@@ -47,6 +47,15 @@ func parseVolume(s string) (volume, error) {
 	case strings.HasSuffix(s, ":rw"):
 		s = strings.TrimSuffix(s, ":rw")
 	}
+	if rest, ok := strings.CutPrefix(s, "s3://"); ok {
+		// s3://bucket[/prefix]:/guest —— bucket 與 prefix 裡不會有 ":/"
+		i := strings.Index(rest, ":/")
+		if i <= 0 {
+			return vol, fmt.Errorf("-v %q：格式是 s3://bucket[/prefix]:/guest[:ro]", s)
+		}
+		vol.host, vol.guest = "s3://"+rest[:i], path.Clean(rest[i+1:])
+		return vol, nil
+	}
 	i := strings.LastIndex(s, ":/")
 	if i <= 0 {
 		return vol, fmt.Errorf("-v %q：格式是 host:guest[:ro]，guest 要是 / 開頭的絕對路徑", s)

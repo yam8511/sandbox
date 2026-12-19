@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	linux "github.com/goccy/go-linux"
@@ -25,12 +26,19 @@ const usage = `用法：gogo [旗標] [程式 [參數...]]
   gogo -allow github.com:443 -allow "*.alpinelinux.org"
   gogo -net -allow-private              連主機與內網也可以
   gogo -net -p 8080:80                  主機 127.0.0.1:8080 → VM 的 80
+  gogo -v s3://bucket/data:/data        掛載 S3 bucket（或其中一個 prefix）
+  gogo -s3-endpoint http://localhost:9000 -v s3://bucket:/mnt:ro
   gogo -- image                         執行 VM 裡名叫 image 的程式（不是子指令）
+
+S3 認證依序讀取：AWS_ACCESS_KEY_ID／AWS_SECRET_ACCESS_KEY → MINIO_ACCESS_KEY／
+MINIO_SECRET_KEY → ~/.aws/credentials。目前資料夾的 .env 會自動載入。
+S3 是主機端存取：VM 不需要 -net，金鑰也不會進到 VM 裡。
 
 旗標：
 `
 
 func main() {
+	loadDotEnv(".env") // 要在定義旗標之前，旗標預設值才讀得到 .env 的內容
 	args := os.Args[1:]
 	if len(args) > 0 && args[0] == "image" {
 		os.Exit(runImage(args[1:]))
@@ -53,7 +61,11 @@ func run(argv []string) int {
 	fs := flag.NewFlagSet("gogo", flag.ContinueOnError)
 	cacheDir := addCacheDirFlag(fs)
 	fs.StringVar(&imageRef, "image", "", "image：registry 名稱、快取 ID、docker save 的 tar／資料夾，或 gogo image save 匯出的檔案；空白用內建 BusyBox。必須有 linux/arm64 版本")
-	fs.Var(&vols, "v", "host:guest[:ro]，可重複。資料夾是即時掛載；檔案是開機時複製一份進去")
+	fs.Var(&vols, "v", "host:guest[:ro]，可重複。資料夾是即時掛載；檔案是開機時複製一份進去；host 寫 s3://bucket[/prefix] 掛載 S3")
+	var s3opts s3Options
+	fs.StringVar(&s3opts.endpoint, "s3-endpoint", os.Getenv("AWS_ENDPOINT_URL"), "S3 endpoint，例如 http://localhost:9000（環境變數 AWS_ENDPOINT_URL）；空白用 AWS")
+	fs.StringVar(&s3opts.region, "s3-region", os.Getenv("AWS_REGION"), "S3 region（環境變數 AWS_REGION）")
+	fs.DurationVar(&s3opts.flushDelay, "s3-flush-delay", 2*time.Second, "S3 檔案停止寫入多久之後上傳；gogo 正常結束時會立刻上傳剩下的")
 	fs.BoolVar(&netAll, "net", false, "允許連到任何公網位址")
 	fs.Var(&allows, "allow", "只允許這個目標，可重複：網域（*.example.com）、IP、CIDR，可加 :port[,port]")
 	fs.Var(&denies, "deny", "封鎖這個目標（優先於 allow），格式同 -allow，可重複")
@@ -88,6 +100,22 @@ func run(argv []string) int {
 
 	var files []volume
 	for _, v := range vols {
+		if strings.HasPrefix(v.host, "s3://") {
+			bucket, err := newS3FS(ctx, v.host, s3opts)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "-v:", err)
+				return 1
+			}
+			// 在 vm.Close 之後執行（defer 後進先出），VM 裡最後寫的檔案才不會遺失。
+			defer func() {
+				if err := bucket.Flush(); err != nil {
+					fmt.Fprintf(os.Stderr, "gogo: 上傳到 %s 失敗，這些檔案沒有存進 bucket：%v\n", bucket, err)
+				}
+			}()
+			config.Mounts = append(config.Mounts, linux.Mount{Path: v.guest, FS: bucket, ReadOnly: v.readOnly})
+			fmt.Fprintf(os.Stderr, "gogo: %s -> VM %s\n", bucket, v.guest)
+			continue
+		}
 		info, err := os.Stat(v.host)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "-v:", err)
