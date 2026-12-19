@@ -1,0 +1,209 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"time"
+
+	linux "github.com/goccy/go-linux"
+	"github.com/goccy/go-linux/oci"
+	"golang.org/x/term"
+)
+
+const usage = `用法：gogo [旗標] [程式 [參數...]]
+       gogo image <子指令>              管理 image（gogo image -h 看說明）
+
+  gogo                                  內建 BusyBox 系統的 sh
+  gogo -image alpine:3.22               alpine 的 sh
+  gogo -image myapp.tar                 docker save 匯出的 image
+  gogo -v C:\data:/data                 掛載主機資料夾（可讀寫）
+  gogo -v C:\conf:/conf:ro -v a.txt:/root/a.txt -- ls -l /conf
+  gogo -net                             對外連線全開（不含內網）
+  gogo -allow github.com:443 -allow "*.alpinelinux.org"
+  gogo -net -allow-private              連主機與內網也可以
+  gogo -net -p 8080:80                  主機 127.0.0.1:8080 → VM 的 80
+  gogo -- image                         執行 VM 裡名叫 image 的程式（不是子指令）
+
+旗標：
+`
+
+func main() {
+	args := os.Args[1:]
+	if len(args) > 0 && args[0] == "image" {
+		os.Exit(runImage(args[1:]))
+	}
+	os.Exit(run(args))
+}
+
+func run(argv []string) int {
+	ctx := context.Background()
+
+	var (
+		imageRef     string
+		vols         volumes
+		netAll       bool
+		allows       hostRules
+		denies       hostRules
+		allowPrivate bool
+		ports        publishes
+	)
+	fs := flag.NewFlagSet("gogo", flag.ContinueOnError)
+	cacheDir := addCacheDirFlag(fs)
+	fs.StringVar(&imageRef, "image", "", "image：registry 名稱、快取 ID、docker save 的 tar／資料夾，或 gogo image save 匯出的檔案；空白用內建 BusyBox。必須有 linux/arm64 版本")
+	fs.Var(&vols, "v", "host:guest[:ro]，可重複。資料夾是即時掛載；檔案是開機時複製一份進去")
+	fs.BoolVar(&netAll, "net", false, "允許連到任何公網位址")
+	fs.Var(&allows, "allow", "只允許這個目標，可重複：網域（*.example.com）、IP、CIDR，可加 :port[,port]")
+	fs.Var(&denies, "deny", "封鎖這個目標（優先於 allow），格式同 -allow，可重複")
+	fs.BoolVar(&allowPrivate, "allow-private", false, "讓 -net／-allow 也能連到 localhost 與內網位址（主機自己的網路）")
+	fs.Var(&ports, "p", "[主機IP:]主機port:VM port[/udp]，可重複。沒寫主機IP 時只聽 127.0.0.1")
+	fs.Usage = func() {
+		fmt.Fprint(os.Stderr, usage)
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(argv); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	config := linux.Config{}
+	if allowPrivate && !netAll && len(allows) == 0 {
+		fmt.Fprintln(os.Stderr, "-allow-private 要搭配 -net 或 -allow")
+		return 2
+	}
+	config.Network.Allow, config.Network.Deny = networkRules(netAll, allows, denies, allowPrivate)
+	if imageRef != "" {
+		image, closeImage, err := openImage(ctx, imageRef, oci.Options{CacheDir: *cacheDir})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "image:", err)
+			return 1
+		}
+		defer closeImage() // defer 是後進先出，會在 vm.Close 之後才關
+		config.Image = image
+	}
+
+	var files []volume
+	for _, v := range vols {
+		info, err := os.Stat(v.host)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "-v:", err)
+			return 1
+		}
+		if !info.IsDir() {
+			files = append(files, v)
+			continue
+		}
+		dir, err := linux.OpenHostDir(v.host)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "-v:", err)
+			return 1
+		}
+		defer dir.Close()
+		config.Mounts = append(config.Mounts, linux.Mount{Path: v.guest, FS: dir, ReadOnly: v.readOnly})
+	}
+
+	vm, err := linux.New(config)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "boot:", err)
+		return 1
+	}
+	defer vm.Close()
+
+	for _, p := range ports {
+		published, err := vm.Publish(p.network, p.host, p.guest)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "-p %s：%v\n", p.host, err)
+			return 1
+		}
+		defer published.Close()
+		fmt.Fprintf(os.Stderr, "gogo: %s %s -> VM %s\n", p.network, published.Addr(), p.guest)
+	}
+
+	for _, f := range files {
+		if err := copyFile(ctx, vm, f.host, f.guest); err != nil {
+			fmt.Fprintf(os.Stderr, "-v %s：複製檔案失敗：%v\n", f.host, err)
+			return 1
+		}
+		if f.readOnly {
+			fmt.Fprintf(os.Stderr, "gogo: %s 是複製進去的，:ro 不適用\n", f.host)
+		}
+	}
+
+	args := fs.Args()
+	if len(args) == 0 {
+		args = []string{"sh"}
+	}
+	program := vm.Command(args[0], args[1:]...)
+	program.Stdin, program.Stdout, program.Stderr = os.Stdin, os.Stdout, os.Stderr
+
+	// 像 docker run -t：在 guest 的 terminal 上跑，提示字元、行編輯、
+	// Ctrl+C 都由 guest 處理。
+	stdin := int(os.Stdin.Fd())
+	program.Terminal = &linux.Terminal{Term: os.Getenv("TERM")}
+	interactive := term.IsTerminal(stdin)
+	if interactive {
+		if cols, rows, err := term.GetSize(int(os.Stdout.Fd())); err == nil {
+			program.Terminal.Rows, program.Terminal.Cols = rows, cols
+		}
+		// 本機的 terminal 原封不動把每個按鍵送過去（raw mode），
+		// 按鍵的意義交給 guest 的 terminal 決定。
+		if err := enableVTOutput(); err != nil {
+			fmt.Fprintln(os.Stderr, "warning: enable VT output:", err)
+		}
+		state, err := term.MakeRaw(stdin)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "raw terminal:", err)
+			return 1
+		}
+		defer term.Restore(stdin, state) //nolint:errcheck // 結束前盡力還原
+	}
+
+	if err := program.Start(ctx); err != nil {
+		fmt.Fprintln(os.Stderr, "start:", err)
+		return 1
+	}
+
+	done := make(chan struct{})
+	if interactive {
+		go followWindow(program, done)
+	}
+	err = program.Wait()
+	close(done)
+
+	var exit *linux.ExitError
+	switch {
+	case err == nil:
+		return 0
+	case errors.As(err, &exit):
+		return exit.ExitCode()
+	default:
+		fmt.Fprintln(os.Stderr, "\r\nwait:", err)
+		return 1
+	}
+}
+
+// followWindow 讓 guest 的視窗大小跟著本機走。Windows 沒有 SIGWINCH，
+// 所以用輪詢；Resize 失敗代表程式已經結束，交給 Wait 回報。
+func followWindow(program *linux.Cmd, done <-chan struct{}) {
+	fd := int(os.Stdout.Fd())
+	lastCols, lastRows, _ := term.GetSize(fd)
+	t := time.NewTicker(300 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-t.C:
+			cols, rows, err := term.GetSize(fd)
+			if err != nil || (cols == lastCols && rows == lastRows) {
+				continue
+			}
+			lastCols, lastRows = cols, rows
+			_ = program.Resize(rows, cols)
+		}
+	}
+}

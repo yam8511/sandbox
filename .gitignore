@@ -1,0 +1,9 @@
+# 編譯產物
+/gogo
+/gogo.exe
+/main
+*.exe
+
+# 執行紀錄、本機設定
+nohup.out
+.env
