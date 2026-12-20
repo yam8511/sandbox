@@ -15,6 +15,7 @@ gogo -v C:\data:/data -net -p 8080:80 # 掛載資料夾、開網路、轉發埠
 | 功能 | 旗標 | 說明 |
 |---|---|---|
 | 互動式終端機 | （預設） | 有 raw mode、會跟著視窗調整大小、會傳回 VM 內程式的結束碼 |
+| 工作目錄 | `-w` | 程式在 VM 裡的哪個目錄執行 |
 | 選擇 image | `-image` | registry 名稱、快取 ID、`docker save` 的 tar，或 `gogo image save` 匯出的檔案 |
 | 掛載主機資料夾／檔案 | `-v host:guest[:ro]` | 資料夾即時掛載，單一檔案在開機時複製進去 |
 | 掛載 S3 bucket | `-v s3://bucket[/prefix]:guest[:ro]` | 類似 CSI 的 S3 掛載，AWS／MinIO／rustfs 都可以 |
@@ -44,6 +45,17 @@ gogo -- uname -a
 gogo -image alpine:3.22 -- cat /etc/os-release
 gogo -- image          # 執行 VM 裡名叫 image 的程式（不是子指令）
 ```
+
+### 工作目錄
+
+```
+gogo -w /tmp                                # 在 /tmp 開 sh
+gogo -v C:\src:/src -w /src -- ls           # 搭配掛載，在專案資料夾裡執行
+```
+
+- `-w` 要是 VM 裡的絕對路徑，相對路徑會被當成用法錯誤（結束碼 2）。
+- 目錄不存在時無法啟動（結束碼 1）。
+- 沒給時用 image 設定的 WorkingDir；內建 BusyBox 是 `/root`。
 
 ### 選擇 image
 
@@ -131,6 +143,7 @@ gogo image save alpine:3.22 a.img   # 匯出轉換好的 image，之後可用 -i
 | 環境變數 | 對應旗標 | 說明 |
 |---|---|---|
 | `GOGO_CACHE_DIR` | `-cache-dir` | image 快取資料夾，預設 `%LocalAppData%\go-linux\images` |
+| `GOGO_WORKDIR` | `-w` | VM 裡的工作目錄（絕對路徑） |
 | `AWS_ENDPOINT_URL` | `-s3-endpoint` | S3 endpoint，空白用 AWS |
 | `AWS_REGION` | `-s3-region` | S3 region |
 | `AWS_ACCESS_KEY_ID`／`AWS_SECRET_ACCESS_KEY` | — | S3 金鑰 |

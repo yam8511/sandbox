@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path"
 	"strings"
 	"time"
 
@@ -13,6 +14,8 @@ import (
 	"github.com/goccy/go-linux/oci"
 	"golang.org/x/term"
 )
+
+const workdirEnv = "GOGO_WORKDIR"
 
 const usage = `用法：gogo [旗標] [程式 [參數...]]
        gogo image <子指令>              管理 image（gogo image -h 看說明）
@@ -26,6 +29,7 @@ const usage = `用法：gogo [旗標] [程式 [參數...]]
   gogo -allow github.com:443 -allow "*.alpinelinux.org"
   gogo -net -allow-private              連主機與內網也可以
   gogo -net -p 8080:80                  主機 127.0.0.1:8080 → VM 的 80
+  gogo -v C:\src:/src -w /src -- ls     在 /src 底下執行
   gogo -v s3://bucket/data:/data        掛載 S3 bucket（或其中一個 prefix）
   gogo -s3-endpoint http://localhost:9000 -v s3://bucket:/mnt:ro
   gogo -- image                         執行 VM 裡名叫 image 的程式（不是子指令）
@@ -70,6 +74,7 @@ func run(argv []string) int {
 	fs.Var(&allows, "allow", "只允許這個目標，可重複：網域（*.example.com）、IP、CIDR，可加 :port[,port]")
 	fs.Var(&denies, "deny", "封鎖這個目標（優先於 allow），格式同 -allow，可重複")
 	fs.BoolVar(&allowPrivate, "allow-private", false, "讓 -net／-allow 也能連到 localhost 與內網位址（主機自己的網路）")
+	workdir := fs.String("w", os.Getenv(workdirEnv), "VM 裡的工作目錄，要是絕對路徑（環境變數 "+workdirEnv+"）；空白用 image 的設定")
 	fs.Var(&ports, "p", "[主機IP:]主機port:VM port[/udp]，可重複。沒寫主機IP 時只聽 127.0.0.1")
 	fs.Usage = func() {
 		fmt.Fprint(os.Stderr, usage)
@@ -79,6 +84,11 @@ func run(argv []string) int {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
+		return 2
+	}
+
+	if *workdir != "" && !path.IsAbs(*workdir) {
+		fmt.Fprintf(os.Stderr, "-w 要是 VM 裡的絕對路徑：%q\n", *workdir)
 		return 2
 	}
 
@@ -167,6 +177,7 @@ func run(argv []string) int {
 	}
 	program := vm.Command(args[0], args[1:]...)
 	program.Stdin, program.Stdout, program.Stderr = os.Stdin, os.Stdout, os.Stderr
+	program.Dir = *workdir // 空字串 = 沿用 image 的 WorkingDir
 
 	// 像 docker run -t：在 guest 的 terminal 上跑，提示字元、行編輯、
 	// Ctrl+C 都由 guest 處理。
